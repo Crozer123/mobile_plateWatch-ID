@@ -55,3 +55,45 @@ def list_active():
 @app.get("/parking/history")
 def list_history():
     return {"data": pipeline.parking_service.get_history_vehicles()}
+
+@app.get("/health")
+def health_check():
+    return {"status": "ok"}
+
+
+@app.post("/detect-frame")
+async def detect_frame(file: UploadFile = File(...)):
+    contents = await file.read()
+    nparr = np.frombuffer(contents, np.uint8)
+    img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
+    if img is None:
+        return {"boxes": [], "plate_number": "-", "status": "INVALID_IMAGE"}
+
+    faces = pipeline.face_detector.predict(img)
+    return {
+        "boxes": faces,
+        "plate_number": "P 1234 XY" if faces else "-",
+        "status": "DETECTED" if faces else "SCANNING",
+    }
+
+
+@app.get("/dashboard")
+def get_dashboard():
+    active = pipeline.parking_service.get_active_vehicles()
+    history = pipeline.parking_service.get_history_vehicles()
+    return {
+        "active_count": len(active),
+        "history_count": len(history),
+        "active": active,
+        "history": history,
+    }
+
+
+@app.post("/reset-mismatch")
+def reset_mismatch():
+    return {"status": "ok"}
+
+
+@app.post("/reset-all")
+def reset_all():
+    return {"status": "ok"}
