@@ -70,10 +70,18 @@ async def detect_frame(file: UploadFile = File(...)):
         return {"boxes": [], "plate_number": "-", "status": "INVALID_IMAGE"}
 
     faces = pipeline.face_detector.predict(img)
+    plates = pipeline.plate_detector.predict(img)
+    all_boxes = faces + plates
+
+    plate_text = "-"
+    if plates:
+        plate_crop = pipeline._crop_box(img, plates[0])
+        plate_text = pipeline.ocr_reader.read_plate(plate_crop)
+
     return {
-        "boxes": faces,
-        "plate_number": "P 1234 XY" if faces else "-",
-        "status": "DETECTED" if faces else "SCANNING",
+        "boxes": all_boxes,
+        "plate_number": plate_text,
+        "status": "DETECTED" if all_boxes else "SCANNING",
     }
 
 
