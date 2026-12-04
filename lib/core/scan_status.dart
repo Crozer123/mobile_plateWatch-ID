@@ -8,7 +8,7 @@ class ScanStatus {
   static const _alarmKeys = ['ALARM', 'REJECTED_MISMATCH', 'STOLEN'];
   static const _mismatchRetryKeys = ['MISMATCH_RETRY'];
   static const _manualKeys = ['MANUAL', 'DENIED', 'REJECT', 'UNREGISTERED', 'NOT_FOUND'];
-  static const _retryKeys = ['SCANNING', 'NO_FACE', 'FACE_NOT', 'MASK', 'HELMET', 'RETRY', 'UNKNOWN'];
+  static const _retryKeys = ['FACE_COVERED', 'SCANNING', 'NO_FACE', 'FACE_NOT', 'MASK', 'HELMET', 'RETRY', 'UNKNOWN'];
   static const _successKeys = ['ENTRY_SUCCESS', 'EXIT_SUCCESS', 'SUCCESS', 'OPEN', 'MATCH', 'VALID', 'GRANTED', 'OK'];
 
   static ScanPhase phaseOf(String status) {

@@ -49,6 +49,7 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
 
   List<BoundingBox> _liveBoxes = const [];
   bool _faceDetected = false;
+  bool _faceCovered = false;
   bool _plateDetected = false;
   String? _plateCandidate;
   String _liveMessage = 'Arahkan wajah & plat motor ke bingkai manis ini ya~';
@@ -145,6 +146,7 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
         setState(() {
           _serverError = true;
           _faceDetected = false;
+          _faceCovered = false;
           _plateDetected = false;
           _plateCandidate = null;
           _liveBoxes = const [];
@@ -156,10 +158,17 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
         _serverError = false;
         _liveBoxes = det.boxes;
         _faceDetected = det.faceDetected;
+        _faceCovered = det.faceCovered;
         _plateDetected = det.plateDetected;
         _plateCandidate = det.plateCandidate;
         _liveMessage = det.message;
       });
+
+      if (det.faceCovered && !det.readyToCapture) {
+        await AlarmSoundService.instance.speakFaceCoveredWarning();
+      } else if (det.faceDetected) {
+        await AlarmSoundService.instance.stopSpeaking();
+      }
 
       if (det.readyToCapture) {
         final captured = frameFile;
@@ -227,9 +236,12 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
 
     switch (phase) {
       case ScanPhase.success:
+        await AlarmSoundService.instance.stopSpeaking();
+        if (!mounted) return;
         setState(() {
           _mismatchBanner = null;
           _mismatchAttempt = 0;
+          _faceCovered = false;
         });
         final entry = rec.isEntryResult;
         final session = entry
@@ -286,9 +298,12 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
         break;
 
       case ScanPhase.alarm:
+        await AlarmSoundService.instance.stopSpeaking();
+        if (!mounted) return;
         setState(() {
           _mismatchBanner = null;
           _mismatchAttempt = 0;
+          _faceCovered = false;
         });
         final regPlate = rec.registeredPlate ?? rec.plateNumber;
         final registered = _store.findActive(regPlate);
@@ -320,7 +335,11 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
 
       case ScanPhase.manual:
       case ScanPhase.retrying:
+        if (rec.faceCovered) {
+          await AlarmSoundService.instance.speakFaceCoveredWarning();
+        }
         setState(() {
+          _faceCovered = rec.faceCovered;
           if (rec.message.isNotEmpty) _liveMessage = rec.message;
         });
         _cooldownUntil = DateTime.now().add(const Duration(milliseconds: 1500));
@@ -360,7 +379,7 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
             TextField(
               controller: ctrl,
               style: AppTheme.mono(size: 13, color: AppColors.textDark),
-              decoration: const InputDecoration(hintText: 'http://192.168.1.155:8001'),
+              decoration: const InputDecoration(hintText: 'http://192.168.1.15:8001'),
             ),
             if (testMsg != null) ...[
               const SizedBox(height: 10),
@@ -480,7 +499,12 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
               Row(children: [
                 Expanded(
                   flex: 10,
-                  child: _sensorChip('Wajah', _faceDetected ? 'Terlihat!' : 'Mencari...', _faceDetected),
+                  child: _sensorChip(
+                    'Wajah',
+                    _faceCovered ? 'Tertutup!' : (_faceDetected ? 'Terlihat!' : 'Mencari...'),
+                    _faceDetected,
+                    warn: _faceCovered,
+                  ),
                 ),
                 const SizedBox(width: 10),
                 Expanded(
@@ -565,6 +589,37 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
                   message: _mismatchBanner!.message,
                   serverError: false,
                 )
+              else if (_faceCovered)
+                AppCard(
+                  color: AppColors.warningBg,
+                  borderColor: AppColors.warningBorder,
+                  shadowColor: AppColors.warningBorder,
+                  radius: 18,
+                  shadowOffset: 3,
+                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                  child: Row(children: [
+                    const Icon(Icons.volume_up_rounded, size: 20, color: AppColors.warning),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                        Text('Wajah Anda Tertutup!', style: AppTheme.heading(size: 13.5, color: AppColors.warning)),
+                        Text(
+                          AlarmSoundService.faceCoveredSpeech,
+                          style: AppTheme.body(size: 12, color: AppColors.warning, height: 1.35),
+                        ),
+                      ]),
+                    ),
+                    const SizedBox(width: 8),
+                    SquishyButton(
+                      label: 'Ulangi',
+                      icon: Icons.campaign_rounded,
+                      variant: SquishyVariant.butter,
+                      fullWidth: false,
+                      compact: true,
+                      onPressed: () => AlarmSoundService.instance.speakFaceCoveredWarning(force: true),
+                    ),
+                  ]),
+                )
               else
                 AppCard(
                   color: bothReady ? AppColors.successBg : AppColors.card,
@@ -645,40 +700,34 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
     );
   }
 
-  Widget _sensorChip(String label, String value, bool ok) => AnimatedContainer(
-        duration: AppTheme.bouncyDuration,
-        curve: AppTheme.bouncyCurve,
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-        decoration: BoxDecoration(
-          color: ok ? AppColors.successBg : AppColors.card,
-          borderRadius: BorderRadius.circular(999),
-          border: Border.all(color: ok ? AppColors.successBorder : AppColors.border, width: 2),
-          boxShadow: [
-            BoxShadow(
-              color: ok ? AppColors.successBorder : AppColors.cardShadow,
-              offset: const Offset(0, 2),
-              blurRadius: 0,
-            ),
-          ],
+  Widget _sensorChip(String label, String value, bool ok, {bool warn = false}) {
+    final bg = warn ? AppColors.warningBg : (ok ? AppColors.successBg : AppColors.card);
+    final br = warn ? AppColors.warningBorder : (ok ? AppColors.successBorder : AppColors.border);
+    final fg = warn ? AppColors.warning : (ok ? AppColors.success : AppColors.textDark);
+    final ic = warn
+        ? Icons.visibility_off_rounded
+        : (ok ? Icons.check_circle_rounded : Icons.search_rounded);
+    return AnimatedContainer(
+      duration: AppTheme.bouncyDuration,
+      curve: AppTheme.bouncyCurve,
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      decoration: BoxDecoration(
+        color: bg,
+        borderRadius: BorderRadius.circular(999),
+        border: Border.all(color: br, width: 2),
+        boxShadow: [BoxShadow(color: br, offset: const Offset(0, 2), blurRadius: 0)],
+      ),
+      child: Row(children: [
+        Icon(ic, size: 15, color: warn || ok ? fg : AppColors.primaryDark),
+        const SizedBox(width: 6),
+        Expanded(
+          child: Text(
+            '$label: $value',
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700, color: fg),
+          ),
         ),
-        child: Row(children: [
-          Icon(
-            ok ? Icons.check_circle_rounded : Icons.search_rounded,
-            size: 15,
-            color: ok ? AppColors.success : AppColors.primaryDark,
-          ),
-          const SizedBox(width: 6),
-          Expanded(
-            child: Text(
-              '$label: $value',
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(
-                fontSize: 11.5,
-                fontWeight: FontWeight.w700,
-                color: ok ? AppColors.success : AppColors.textDark,
-              ),
-            ),
-          ),
-        ]),
-      );
+      ]),
+    );
+  }
 }

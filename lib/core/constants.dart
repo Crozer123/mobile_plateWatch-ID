@@ -1,6 +1,6 @@
 class AppConstants {
   /// Alamat base URL server FastAPI di laptop (ganti lewat tombol Setting di kamera jika IP berubah).
-  static String baseUrl = 'http://192.168.1.155:8001';
+  static String baseUrl = 'http://192.168.1.15:8001';
 
   static void setBaseUrl(String raw) {
     var trimmed = raw.trim();

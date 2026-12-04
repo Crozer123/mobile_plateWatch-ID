@@ -2,6 +2,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:platewatch/core/app_colors.dart';
 import 'package:platewatch/main.dart';
+import 'package:platewatch/models/parking_record.dart';
+import 'package:platewatch/services/alarm_sound_service.dart';
 import 'package:platewatch/services/parking_store.dart';
 import 'package:platewatch/views/active_parking_screen.dart';
 
@@ -10,6 +12,22 @@ void main() {
     expect(AppColors.bg, const Color(0xFFFFF8FA));
     expect(AppColors.textDark, const Color(0xFF4A2C36));
     expect(AppColors.primary, const Color(0xFFF4729B));
+    expect(
+      AlarmSoundService.faceCoveredSpeech,
+      'Wajah anda tertutup, mohon untuk diperlihatkan wajahnya',
+    );
+
+    final det = DetectFrameResult.fromJson({
+      'face_detected': false,
+      'face_covered': true,
+      'plate_detected': true,
+      'ready_to_capture': false,
+      'plate_candidate': 'B 4821 SKA',
+      'boxes': [],
+      'message': AlarmSoundService.faceCoveredSpeech,
+    });
+    expect(det.faceCovered, isTrue);
+    expect(det.readyToCapture, isFalse);
 
     await tester.pumpWidget(const PlateWatchApp());
     expect(find.byType(PlateWatchApp), findsOneWidget);

@@ -4,14 +4,16 @@ import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioTrack
+import android.speech.tts.TextToSpeech
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
+import java.util.Locale
 import kotlin.concurrent.thread
 import kotlin.math.PI
 import kotlin.math.sin
 
-class MainActivity : FlutterActivity() {
+class MainActivity : FlutterActivity(), TextToSpeech.OnInitListener {
     companion object {
         private const val CHANNEL = "com.example.platewatch/alarm"
         private const val SAMPLE_RATE = 44100
@@ -23,12 +25,22 @@ class MainActivity : FlutterActivity() {
     private var alarmThread: Thread? = null
     private var activeTrack: AudioTrack? = null
 
+    private var tts: TextToSpeech? = null
+    @Volatile
+    private var ttsReady = false
+    private var pendingSpeech: String? = null
+
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        if (tts == null) {
+            tts = TextToSpeech(applicationContext, this)
+        }
+
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL)
             .setMethodCallHandler { call, result ->
                 when (call.method) {
                     "startAlarm" -> {
+                        stopSpeaking()
                         startAlarm()
                         result.success(true)
                     }
@@ -40,9 +52,65 @@ class MainActivity : FlutterActivity() {
                         playWarningBeep()
                         result.success(true)
                     }
+                    "speakWarning" -> {
+                        val text = call.argument<String>("text")
+                            ?: "Wajah anda tertutup, mohon untuk diperlihatkan wajahnya"
+                        speakText(text)
+                        result.success(true)
+                    }
+                    "stopSpeaking" -> {
+                        stopSpeaking()
+                        result.success(true)
+                    }
                     else -> result.notImplemented()
                 }
             }
+    }
+
+    override fun onInit(status: Int) {
+        if (status != TextToSpeech.SUCCESS) return
+        val engine = tts ?: return
+        try {
+            val attrs = AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_ALARM)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                .build()
+            engine.setAudioAttributes(attrs)
+            val idLocale = Locale("id", "ID")
+            val res = engine.setLanguage(idLocale)
+            if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
+                engine.setLanguage(Locale.getDefault())
+            }
+            engine.setSpeechRate(0.96f)
+            engine.setPitch(1.04f)
+            ttsReady = true
+            pendingSpeech?.let {
+                pendingSpeech = null
+                speakText(it)
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun speakText(text: String) {
+        if (playing) return
+        val engine = tts ?: return
+        if (!ttsReady) {
+            pendingSpeech = text
+            return
+        }
+        try {
+            engine.speak(text, TextToSpeech.QUEUE_FLUSH, null, "platewatch_face_warn")
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun stopSpeaking() {
+        pendingSpeech = null
+        try {
+            tts?.stop()
+        } catch (_: Throwable) {
+        }
     }
 
     private fun buildAlarmTrack(minBufBytes: Int): AudioTrack {
@@ -183,6 +251,12 @@ class MainActivity : FlutterActivity() {
 
     override fun onDestroy() {
         stopAlarm()
+        try {
+            tts?.stop()
+            tts?.shutdown()
+        } catch (_: Throwable) {
+        }
+        tts = null
         super.onDestroy()
     }
 }
