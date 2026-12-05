@@ -3,6 +3,7 @@ import '../core/app_colors.dart';
 import '../core/app_theme.dart';
 import '../core/constants.dart';
 import '../core/scan_status.dart';
+import '../services/api_service.dart';
 import 'app_card.dart';
 
 /// Banner status di bawah kamera: verifikasi cocok / mismatch retry (1-2x) / error server.
@@ -160,21 +161,27 @@ class _RetryBanner extends StatelessWidget {
 class _ServerErrorBanner extends StatelessWidget {
   const _ServerErrorBanner();
   @override
-  Widget build(BuildContext context) => AppCard(
-        color: AppColors.dangerBg,
-        borderColor: AppColors.dangerBorder,
-        shadowColor: AppColors.dangerBorder,
-        radius: 20,
-        padding: const EdgeInsets.all(13),
-        child: Row(children: [
-          const Icon(Icons.cloud_off_rounded, color: AppColors.danger),
-          const SizedBox(width: 10),
-          Expanded(
-            child: Text(
-              'Ups, server AI (${AppConstants.baseUrl}) belum nyambung nih. Cek apakah FastAPI menyala dan WiFi sama ya!',
-              style: AppTheme.body(size: 12, color: AppColors.danger, height: 1.45),
-            ),
+  Widget build(BuildContext context) {
+    final authErr = ApiService.lastAuthError;
+    final text = authErr
+        ? 'API Key belum cocok dengan server AI (${AppConstants.baseUrl}). Ketuk ikon Pengaturan di kanan atas untuk mengisi API Key.'
+        : 'Ups, server AI (${AppConstants.baseUrl}) belum nyambung nih. Cek apakah FastAPI menyala dan WiFi sama ya!';
+    return AppCard(
+      color: AppColors.dangerBg,
+      borderColor: AppColors.dangerBorder,
+      shadowColor: AppColors.dangerBorder,
+      radius: 20,
+      padding: const EdgeInsets.all(13),
+      child: Row(children: [
+        Icon(authErr ? Icons.vpn_key_off_rounded : Icons.cloud_off_rounded, color: AppColors.danger),
+        const SizedBox(width: 10),
+        Expanded(
+          child: Text(
+            text,
+            style: AppTheme.body(size: 12, color: AppColors.danger, height: 1.45),
           ),
-        ]),
-      );
+        ),
+      ]),
+    );
+  }
 }

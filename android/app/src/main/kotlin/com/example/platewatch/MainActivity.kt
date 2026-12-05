@@ -1,14 +1,27 @@
 package com.example.platewatch
 
+import android.content.Context
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioTrack
+import android.os.Build
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
 import android.speech.tts.TextToSpeech
+import android.util.Base64
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
+import java.nio.charset.StandardCharsets
+import java.security.KeyStore
 import java.util.Locale
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
 import kotlin.concurrent.thread
 import kotlin.math.PI
 import kotlin.math.sin
@@ -16,10 +29,19 @@ import kotlin.math.sin
 class MainActivity : FlutterActivity(), TextToSpeech.OnInitListener {
     companion object {
         private const val CHANNEL = "com.example.platewatch/alarm"
+        private const val SECURE_CONFIG_CHANNEL = "com.example.platewatch/secure_config"
+        private const val LOCAL_DB_CHANNEL = "com.example.platewatch/local_db"
+        private const val PREFS_NAME = "platewatch_secure_cfg"
+        private const val KEY_BASE_URL = "base_url"
+        private const val KEY_API_KEY_ENC = "api_key_enc"
+        private const val KEY_API_KEY_IV = "api_key_iv"
+        private const val KEYSTORE_ALIAS = "platewatch_cfg_aes_v1"
         private const val SAMPLE_RATE = 44100
     }
 
     private val alarmLock = Any()
+    private val dbExecutor: ExecutorService = Executors.newSingleThreadExecutor()
+    private val localDb by lazy { LocalParkingDb(applicationContext) }
     @Volatile
     private var playing = false
     private var alarmThread: Thread? = null
@@ -65,6 +87,155 @@ class MainActivity : FlutterActivity(), TextToSpeech.OnInitListener {
                     else -> result.notImplemented()
                 }
             }
+
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, SECURE_CONFIG_CHANNEL)
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "loadConfig" -> {
+                        try {
+                            result.success(loadSecureConfig())
+                        } catch (e: Throwable) {
+                            result.error("CONFIG_LOAD_ERROR", e.message ?: "Failed to load config", null)
+                        }
+                    }
+                    "saveConfig" -> {
+                        try {
+                            val baseUrl = call.argument<String>("baseUrl")
+                            val apiKey = call.argument<String>("apiKey")
+                            saveSecureConfig(baseUrl, apiKey)
+                            result.success(true)
+                        } catch (e: Throwable) {
+                            result.error("CONFIG_SAVE_ERROR", e.message ?: "Failed to save config", null)
+                        }
+                    }
+                    "clearConfig" -> {
+                        try {
+                            getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                                .edit()
+                                .clear()
+                                .apply()
+                            result.success(true)
+                        } catch (e: Throwable) {
+                            result.error("CONFIG_CLEAR_ERROR", e.message ?: "Failed to clear config", null)
+                        }
+                    }
+                    else -> result.notImplemented()
+                }
+            }
+
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, LOCAL_DB_CHANNEL)
+            .setMethodCallHandler { call, result ->
+                val args = call.arguments as? Map<String, Any?> ?: emptyMap()
+                when (call.method) {
+                    "loadAll" -> runDbTask(result) { localDb.loadAll() }
+                    "insertEntry" -> runDbTask(result) { localDb.insertEntry(args) }
+                    "completeExit" -> runDbTask(result) { localDb.completeExit(args) }
+                    "insertRejected" -> runDbTask(result) { localDb.insertRejected(args) }
+                    "persistSnapshot" -> runDbTask(result) {
+                        val src = args["source_path"] as? String ?: ""
+                        localDb.persistSnapshot(src)
+                    }
+                    "clearAll" -> runDbTask(result) {
+                        localDb.clearAll()
+                        true
+                    }
+                    else -> result.notImplemented()
+                }
+            }
+    }
+
+    private fun runDbTask(result: MethodChannel.Result, block: () -> Any?) {
+        dbExecutor.execute {
+            try {
+                val out = block()
+                runOnUiThread { result.success(out) }
+            } catch (e: Throwable) {
+                runOnUiThread {
+                    result.error("LOCAL_DB_ERROR", e.message ?: "Database error", null)
+                }
+            }
+        }
+    }
+
+    private fun getOrCreateAesKey(): SecretKey {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
+            throw IllegalStateException("Android API < 23 tidak mendukung Keystore AES-GCM")
+        }
+        val keyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        val existing = keyStore.getKey(KEYSTORE_ALIAS, null) as? SecretKey
+        if (existing != null) return existing
+
+        val generator = KeyGenerator.getInstance(
+            KeyProperties.KEY_ALGORITHM_AES,
+            "AndroidKeyStore",
+        )
+        val spec = KeyGenParameterSpec.Builder(
+            KEYSTORE_ALIAS,
+            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
+        )
+            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+            .setKeySize(256)
+            .setRandomizedEncryptionRequired(true)
+            .build()
+        generator.init(spec)
+        return generator.generateKey()
+    }
+
+    private fun encryptSecret(plainText: String): Pair<String, String> {
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, getOrCreateAesKey())
+        val iv = Base64.encodeToString(cipher.iv, Base64.NO_WRAP)
+        val enc = cipher.doFinal(plainText.toByteArray(StandardCharsets.UTF_8))
+        return Pair(iv, Base64.encodeToString(enc, Base64.NO_WRAP))
+    }
+
+    private fun decryptSecret(ivB64: String, encB64: String): String {
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        val iv = Base64.decode(ivB64, Base64.NO_WRAP)
+        val enc = Base64.decode(encB64, Base64.NO_WRAP)
+        cipher.init(Cipher.DECRYPT_MODE, getOrCreateAesKey(), GCMParameterSpec(128, iv))
+        val plain = cipher.doFinal(enc)
+        return String(plain, StandardCharsets.UTF_8)
+    }
+
+    private fun saveSecureConfig(baseUrl: String?, apiKey: String?) {
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val editor = prefs.edit()
+        val cleanUrl = baseUrl?.trim().orEmpty()
+        if (cleanUrl.isNotEmpty()) {
+            editor.putString(KEY_BASE_URL, cleanUrl)
+        }
+        val cleanKey = apiKey?.trim().orEmpty()
+        if (cleanKey.isNotEmpty()) {
+            val (iv, enc) = encryptSecret(cleanKey)
+            editor.putString(KEY_API_KEY_IV, iv)
+            editor.putString(KEY_API_KEY_ENC, enc)
+        } else {
+            editor.remove(KEY_API_KEY_IV)
+            editor.remove(KEY_API_KEY_ENC)
+        }
+        editor.apply()
+    }
+
+    private fun loadSecureConfig(): Map<String, String?> {
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val baseUrl = prefs.getString(KEY_BASE_URL, null)
+        val iv = prefs.getString(KEY_API_KEY_IV, null)
+        val enc = prefs.getString(KEY_API_KEY_ENC, null)
+        var apiKey: String? = null
+        if (!iv.isNullOrBlank() && !enc.isNullOrBlank()) {
+            apiKey = try {
+                decryptSecret(iv, enc)
+            } catch (_: Throwable) {
+                prefs.edit().remove(KEY_API_KEY_IV).remove(KEY_API_KEY_ENC).apply()
+                null
+            }
+        }
+        return mapOf(
+            "baseUrl" to baseUrl,
+            "apiKey" to apiKey,
+        )
     }
 
     override fun onInit(status: Int) {
@@ -251,6 +422,11 @@ class MainActivity : FlutterActivity(), TextToSpeech.OnInitListener {
 
     override fun onDestroy() {
         stopAlarm()
+        try {
+            dbExecutor.shutdown()
+            localDb.close()
+        } catch (_: Throwable) {
+        }
         try {
             tts?.stop()
             tts?.shutdown()

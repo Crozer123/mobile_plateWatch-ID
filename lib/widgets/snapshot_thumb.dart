@@ -2,6 +2,7 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import '../core/app_colors.dart';
 import '../core/app_theme.dart';
+import '../core/constants.dart';
 import '../models/bounding_box.dart';
 import 'bbox_pointer.dart';
 
@@ -28,7 +29,16 @@ class SnapshotThumb extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final p = path;
-    final has = p != null && File(p).existsSync();
+    final remoteUrl = AppConstants.isRemoteMediaRef(p) ? AppConstants.resolveMediaUrl(p) : null;
+    final hasLocal = remoteUrl == null && p != null && File(p).existsSync();
+    final has = remoteUrl != null || hasLocal;
+    final fallbackIcon = Center(
+      child: Icon(
+        Icons.image_not_supported_outlined,
+        color: AppColors.border.withValues(alpha: .45),
+        size: 30,
+      ),
+    );
     return Container(
       height: height,
       decoration: BoxDecoration(
@@ -38,10 +48,17 @@ class SnapshotThumb extends StatelessWidget {
       ),
       clipBehavior: Clip.antiAlias,
       child: Stack(fit: StackFit.expand, children: [
-        if (has)
+        if (remoteUrl != null)
+          Image.network(
+            remoteUrl,
+            fit: BoxFit.cover,
+            headers: AppConstants.authHeaders(),
+            errorBuilder: (_, __, ___) => fallbackIcon,
+          )
+        else if (hasLocal)
           Image.file(File(p), fit: BoxFit.cover)
         else
-          Center(child: Icon(Icons.image_not_supported_outlined, color: AppColors.border.withValues(alpha: .45), size: 30)),
+          fallbackIcon,
         if (has) BBoxPointer(boxes: boxes, imageSize: imageSize),
         if (tag != null)
           Positioned(

@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!--
+      PlateWatch terhubung ke server FastAPI di jaringan LAN (WiFi/Hotspot laptop).
+      Android network-security-config tidak mendukung wildcard subnet IP (192.168.*.*),
+      sehingga cleartextTrafficPermitted="true" dibatasi oleh validasi RFC1918/loopback
+      di lapisan Dart, sementara trust-anchors dibatasi hanya ke sistem CA.
+    -->
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>

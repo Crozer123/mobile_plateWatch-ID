@@ -19,6 +19,10 @@ class _HistoryScreenState extends State<HistoryScreen> {
   String _query = '';
   int _filter = 0; // 0 semua, 1 selesai, 2 alarm/ditolak
 
+  Future<void> _refresh() async {
+    await _store.initFromLocalDb();
+  }
+
   @override
   Widget build(BuildContext context) {
     return KawaiiBackground(
@@ -37,7 +41,10 @@ class _HistoryScreenState extends State<HistoryScreen> {
               return s.plate.replaceAll(' ', '').toUpperCase().contains(q);
             }).toList();
 
-            return ListView(padding: const EdgeInsets.fromLTRB(16, 12, 16, 28), children: [
+            return RefreshIndicator(
+              color: AppColors.primary,
+              onRefresh: _refresh,
+              child: ListView(padding: const EdgeInsets.fromLTRB(16, 12, 16, 28), children: [
               Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
                 Expanded(
                   child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
@@ -131,7 +138,8 @@ class _HistoryScreenState extends State<HistoryScreen> {
                     onTap: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => TicketDetailScreen(session: s))),
                   ),
                 ),
-            ]);
+            ]),
+            );
           },
         ),
       ),

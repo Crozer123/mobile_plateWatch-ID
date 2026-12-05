@@ -1,7 +1,9 @@
 import 'dart:io';
 import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
+import 'package:http/http.dart' as http;
 import '../core/app_colors.dart';
+import '../core/constants.dart';
 import '../models/bounding_box.dart';
 
 /// Memotong bagian foto sesuai bounding box (mis. hanya wajah / hanya plat) bergaya stiker polaroid.
@@ -35,10 +37,32 @@ class _BoxCropState extends State<BoxCrop> {
     _load();
   }
 
+  @override
+  void didUpdateWidget(covariant BoxCrop oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.path != widget.path) {
+      _img = null;
+      _load();
+    }
+  }
+
   Future<void> _load() async {
     try {
-      final img = await decodeImageFromList(await File(widget.path).readAsBytes());
-      if (mounted) setState(() => _img = img);
+      final path = widget.path;
+      if (AppConstants.isRemoteMediaRef(path)) {
+        final url = AppConstants.resolveMediaUrl(path);
+        if (url == null) return;
+        final res = await http
+            .get(Uri.parse(url), headers: AppConstants.authHeaders())
+            .timeout(const Duration(seconds: 6));
+        if (res.statusCode != 200 || res.bodyBytes.isEmpty) return;
+        final img = await decodeImageFromList(res.bodyBytes);
+        if (mounted && path == widget.path) setState(() => _img = img);
+      } else {
+        final bytes = await File(path).readAsBytes();
+        final img = await decodeImageFromList(bytes);
+        if (mounted && path == widget.path) setState(() => _img = img);
+      }
     } catch (_) {}
   }
 

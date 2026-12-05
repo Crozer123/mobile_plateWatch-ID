@@ -20,6 +20,10 @@ class _ActiveParkingScreenState extends State<ActiveParkingScreen> {
   String _query = '';
   bool _newestFirst = true;
 
+  Future<void> _refresh() async {
+    await _store.initFromLocalDb();
+  }
+
   @override
   Widget build(BuildContext context) {
     return KawaiiBackground(
@@ -34,7 +38,10 @@ class _ActiveParkingScreenState extends State<ActiveParkingScreen> {
                 .toList();
             list.sort((a, b) => _newestFirst ? b.entryTime.compareTo(a.entryTime) : a.entryTime.compareTo(b.entryTime));
 
-            return ListView(padding: const EdgeInsets.fromLTRB(16, 12, 16, 28), children: [
+            return RefreshIndicator(
+              color: AppColors.primary,
+              onRefresh: _refresh,
+              child: ListView(padding: const EdgeInsets.fromLTRB(16, 12, 16, 28), children: [
               // Header asimetris ala scrapbook
               Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
                 Expanded(
@@ -197,7 +204,8 @@ class _ActiveParkingScreenState extends State<ActiveParkingScreen> {
                   padding: const EdgeInsets.only(bottom: 12),
                   child: VehicleCard(session: s, onTap: () => showParkingDetailModal(context, s)),
                 ),
-            ]);
+            ]),
+            );
           },
         ),
       ),

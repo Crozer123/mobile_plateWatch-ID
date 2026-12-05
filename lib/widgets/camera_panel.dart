@@ -101,7 +101,8 @@ class CameraPanel extends StatelessWidget {
 class CameraView extends StatelessWidget {
   final CameraController? controller;
   final String? error;
-  const CameraView({super.key, required this.controller, this.error});
+  final VoidCallback? onRetry;
+  const CameraView({super.key, required this.controller, this.error, this.onRetry});
 
   @override
   Widget build(BuildContext context) {
@@ -111,19 +112,42 @@ class CameraView extends StatelessWidget {
       child = Center(
         child: Padding(
           padding: const EdgeInsets.all(16),
-          child: Text(error!, textAlign: TextAlign.center, style: AppTheme.body(size: 12.5, color: AppColors.card)),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(error!, textAlign: TextAlign.center, style: AppTheme.body(size: 12.5, color: AppColors.card)),
+              if (onRetry != null) ...[
+                const SizedBox(height: 12),
+                ElevatedButton.icon(
+                  onPressed: onRetry,
+                  icon: const Icon(Icons.refresh_rounded, size: 16),
+                  label: const Text('Buka Ulang Kamera'),
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: AppColors.primary,
+                    foregroundColor: Colors.white,
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(999)),
+                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+                  ),
+                ),
+              ],
+            ],
+          ),
         ),
       );
     } else if (c == null || !c.value.isInitialized) {
       child = const Center(child: CircularProgressIndicator(strokeWidth: 2.5, color: AppColors.primary));
     } else {
-      final size = c.value.previewSize!;
-      child = ClipRect(
-        child: FittedBox(
-          fit: BoxFit.cover,
-          child: SizedBox(width: size.height, height: size.width, child: CameraPreview(c)),
-        ),
-      );
+      final size = c.value.previewSize;
+      if (size == null || size.width <= 0 || size.height <= 0) {
+        child = Center(child: CameraPreview(c));
+      } else {
+        child = ClipRect(
+          child: FittedBox(
+            fit: BoxFit.cover,
+            child: SizedBox(width: size.height, height: size.width, child: CameraPreview(c)),
+          ),
+        );
+      }
     }
     return Container(color: AppColors.cameraBg, child: child);
   }

@@ -10,10 +10,12 @@ import '../core/demo_data.dart';
 import '../core/scan_status.dart';
 import '../models/bounding_box.dart';
 import '../models/parking_record.dart';
+import '../models/parking_session.dart';
 import '../services/alarm_sound_service.dart';
 import '../services/api_service.dart';
 import '../services/mock_scan_service.dart';
 import '../services/parking_store.dart';
+import '../services/parking_verifier.dart';
 import '../widgets/app_card.dart';
 import '../widgets/bbox_pointer.dart';
 import '../widgets/camera_panel.dart';
@@ -39,6 +41,13 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
 
   CameraController? _cam;
   String? _camError;
+  int _camEpoch = 0;
+  bool _camInitializing = false;
+  bool _camReinitPending = false;
+  bool _pickingGallery = false;
+  Future<void>? _disposeFuture;
+  AppLifecycleState _appLifecycle = AppLifecycleState.resumed;
+  bool _wasScannerActive = true;
 
   Timer? _autoTimer;
   bool _autoScanEnabled = true;
@@ -60,72 +69,225 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
   @override
   void initState() {
     super.initState();
+    _wasScannerActive = _store.scannerTabActive;
+    _store.addListener(_onStoreChanged);
     WidgetsBinding.instance.addObserver(this);
-    _initCamera();
+    if (_wasScannerActive) {
+      _ensureCameraReady();
+    }
     _syncDashboard();
     _autoTimer = Timer.periodic(const Duration(milliseconds: 1100), (_) => _autoTick());
   }
 
   @override
   void dispose() {
+    _store.removeListener(_onStoreChanged);
     WidgetsBinding.instance.removeObserver(this);
     _autoTimer?.cancel();
+    _camEpoch++;
     _cam?.dispose();
     super.dispose();
   }
 
+  void _onStoreChanged() {
+    final nowActive = _store.scannerTabActive;
+    if (nowActive == _wasScannerActive) return;
+    _wasScannerActive = nowActive;
+    if (!nowActive) {
+      _releaseCamera();
+    } else if (mounted && _appLifecycle == AppLifecycleState.resumed && !_pickingGallery) {
+      _ensureCameraReady();
+    }
+  }
+
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    final c = _cam;
-    if (c == null || !c.value.isInitialized) return;
-    if (state == AppLifecycleState.inactive || state == AppLifecycleState.paused) {
-      c.dispose();
-      if (mounted) setState(() => _cam = null);
+    _appLifecycle = state;
+    if (state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.detached) {
+      _releaseCamera();
     } else if (state == AppLifecycleState.resumed) {
-      _initCamera();
+      if (!_pickingGallery && _store.scannerTabActive) {
+        _ensureCameraReady();
+      }
     }
   }
 
   Future<void> _syncDashboard() async {
-    final dash = await _api.fetchDashboard();
-    if (dash != null && mounted) _store.syncFromDashboard(dash);
+    await _store.initFromLocalDb();
+    final health = await _api.checkHealthDetailed();
+    if (!mounted) return;
+    if (health.isReady && _serverError) {
+      setState(() => _serverError = false);
+    }
   }
 
-  Future<void> _initCamera() async {
-    try {
-      final cams = await availableCameras();
-      if (cams.isEmpty) {
-        if (mounted) setState(() => _camError = 'Kamera tidak ditemukan.\nCoba pakai tombol galeri di atas ya!');
-        return;
-      }
-      final cam = cams.firstWhere((c) => c.lensDirection == CameraLensDirection.back, orElse: () => cams.first);
-      final c = CameraController(cam, ResolutionPreset.medium, enableAudio: false);
-      await c.initialize();
+  Future<void> _releaseCamera() async {
+    _camEpoch++;
+    final old = _cam;
+    if (mounted) {
+      setState(() => _cam = null);
+    } else {
+      _cam = null;
+    }
+    if (old != null) {
+      final f = old.dispose();
+      _disposeFuture = f;
       try {
-        await c.setFlashMode(FlashMode.off);
-      } catch (_) {}
-      if (!mounted) {
-        c.dispose();
+        await f;
+      } catch (_) {
+      } finally {
+        if (identical(_disposeFuture, f)) _disposeFuture = null;
+      }
+    }
+  }
+
+  Future<void> _ensureCameraReady() async {
+    if (!mounted || !_store.scannerTabActive) return;
+    if (_pickingGallery || _appLifecycle != AppLifecycleState.resumed) return;
+    final existing = _cam;
+    if (existing != null && existing.value.isInitialized && !existing.value.hasError) {
+      return;
+    }
+    if (_camInitializing) {
+      _camReinitPending = true;
+      return;
+    }
+
+    _camInitializing = true;
+    final epoch = ++_camEpoch;
+    if (mounted && _camError != null) {
+      setState(() => _camError = null);
+    }
+
+    try {
+      final pendingDispose = _disposeFuture;
+      if (pendingDispose != null) {
+        await pendingDispose;
+      }
+      if (!mounted ||
+          epoch != _camEpoch ||
+          !_store.scannerTabActive ||
+          _appLifecycle != AppLifecycleState.resumed ||
+          _pickingGallery) {
         return;
       }
+
+      final cams = await availableCameras();
+      if (!mounted ||
+          epoch != _camEpoch ||
+          !_store.scannerTabActive ||
+          _appLifecycle != AppLifecycleState.resumed ||
+          _pickingGallery) {
+        return;
+      }
+      if (cams.isEmpty) {
+        setState(() => _camError = 'Kamera tidak ditemukan.\nCoba pakai tombol galeri di atas ya!');
+        return;
+      }
+
+      final cam = cams.firstWhere((c) => c.lensDirection == CameraLensDirection.back, orElse: () => cams.first);
+      CameraController? created;
+      Object? lastErr;
+      for (var attempt = 0; attempt < 2; attempt++) {
+        if (!mounted ||
+            epoch != _camEpoch ||
+            !_store.scannerTabActive ||
+            _appLifecycle != AppLifecycleState.resumed ||
+            _pickingGallery) {
+          return;
+        }
+        final ctrl = CameraController(cam, ResolutionPreset.medium, enableAudio: false);
+        try {
+          await ctrl.initialize();
+          created = ctrl;
+          lastErr = null;
+          break;
+        } catch (e) {
+          lastErr = e;
+          try {
+            await ctrl.dispose();
+          } catch (_) {}
+          if (attempt == 0) {
+            await Future.delayed(const Duration(milliseconds: 350));
+          }
+        }
+      }
+
+      if (created == null) {
+        if (mounted && epoch == _camEpoch) {
+          final isPerm = lastErr is CameraException &&
+              (lastErr.code.toLowerCase().contains('access') || lastErr.code.toLowerCase().contains('permission'));
+          setState(() {
+            _camError = isPerm
+                ? 'Izin kamera belum diberikan.\nIzinkan kamera lalu ketuk Buka Ulang Kamera.'
+                : 'Kamera belum bisa dibuka.\nKetuk Buka Ulang Kamera atau pakai Galeri.';
+          });
+        }
+        return;
+      }
+
+      if (!mounted ||
+          epoch != _camEpoch ||
+          !_store.scannerTabActive ||
+          _appLifecycle != AppLifecycleState.resumed ||
+          _pickingGallery) {
+        try {
+          await created.dispose();
+        } catch (_) {}
+        return;
+      }
+
+      try {
+        await created.setFlashMode(FlashMode.off);
+      } catch (_) {}
+
+      if (!mounted ||
+          epoch != _camEpoch ||
+          !_store.scannerTabActive ||
+          _appLifecycle != AppLifecycleState.resumed ||
+          _pickingGallery) {
+        try {
+          await created.dispose();
+        } catch (_) {}
+        return;
+      }
+
       setState(() {
-        _cam = c;
+        _cam = created;
         _camError = null;
       });
     } catch (_) {
-      if (mounted) setState(() => _camError = 'Kamera belum bisa dibuka.\nCek izin kamera di setelan HP yuk!');
+      if (mounted && epoch == _camEpoch) {
+        setState(() => _camError = 'Kamera belum bisa dibuka.\nCek izin kamera di setelan HP yuk!');
+      }
+    } finally {
+      _camInitializing = false;
+      final wantRetry = _camReinitPending;
+      _camReinitPending = false;
+      if (wantRetry &&
+          mounted &&
+          _store.scannerTabActive &&
+          _appLifecycle == AppLifecycleState.resumed &&
+          !_pickingGallery &&
+          _cam == null) {
+        scheduleMicrotask(_ensureCameraReady);
+      }
     }
   }
 
   Future<void> _autoTick() async {
     if (!mounted) return;
-    if (!_autoScanEnabled || _busy || _checkingFrame) return;
+    if (!_autoScanEnabled || _busy || _checkingFrame || _pickingGallery) return;
+    if (_appLifecycle != AppLifecycleState.resumed) return;
     if (!_store.scannerTabActive) return;
     if (ModalRoute.of(context)?.isCurrent != true) return;
     if (DateTime.now().isBefore(_cooldownUntil)) return;
 
     final c = _cam;
-    if (c == null || !c.value.isInitialized || c.value.isTakingPicture) return;
+    if (c == null || !c.value.isInitialized || c.value.hasError || c.value.isTakingPicture) return;
 
     _checkingFrame = true;
     File? frameFile;
@@ -188,9 +350,20 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
   }
 
   Future<void> _pickGallery() async {
-    if (_busy) return;
-    final x = await ImagePicker().pickImage(source: ImageSource.gallery);
-    if (x != null) await _processCaptured(File(x.path));
+    if (_busy || _pickingGallery) return;
+    _pickingGallery = true;
+    await _releaseCamera();
+    try {
+      final x = await ImagePicker().pickImage(source: ImageSource.gallery);
+      if (x != null && mounted) {
+        await _processCaptured(File(x.path), keepFileOnNonTerminal: true);
+      }
+    } finally {
+      _pickingGallery = false;
+      if (mounted && _store.scannerTabActive && _appLifecycle == AppLifecycleState.resumed) {
+        await _ensureCameraReady();
+      }
+    }
   }
 
   Future<Size?> _readSize(File f) async {
@@ -202,153 +375,199 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
     }
   }
 
-  Future<void> _processCaptured(File image) async {
+  Future<void> _processCaptured(File image, {bool keepFileOnNonTerminal = false}) async {
+    var keepFile = keepFileOnNonTerminal;
     setState(() {
       _busy = true;
       _serverError = false;
     });
 
-    final size = await _readSize(image);
-    final rec = kUseMockScan ? await MockScanService.scan(image.path) : await _api.scanFrame(image.path, 'AUTO');
-    if (!mounted) return;
+    try {
+      final size = await _readSize(image);
+      late final ParkingRecord rec;
+      ParkingSession? persistedSession;
+      String displayImagePath = image.path;
+      var persistedInVerifier = false;
 
-    if (rec == null) {
+      if (kUseMockScan) {
+        final mock = await MockScanService.scan(image.path);
+        if (!mounted) return;
+        if (mock == null) {
+          _cooldownUntil = DateTime.now().add(const Duration(seconds: 2));
+          return;
+        }
+        rec = mock;
+      } else {
+        final analysis = await _api.analyzeFrame(image.path);
+        if (!mounted) return;
+        if (analysis == null) {
+          setState(() => _serverError = true);
+          _cooldownUntil = DateTime.now().add(const Duration(seconds: 2));
+          return;
+        }
+        final outcome = await ParkingVerifier.instance.evaluateAndPersist(
+          analysis: analysis,
+          imagePath: image.path,
+          imageSize: size,
+          gateMode: 'AUTO',
+        );
+        if (!mounted) return;
+        rec = outcome.record;
+        persistedSession = outcome.session;
+        displayImagePath = outcome.displayImagePath;
+        persistedInVerifier = true;
+      }
+
+      final phase = rec.phase;
       setState(() {
         _busy = false;
-        _serverError = true;
+        _liveBoxes = rec.boxes;
       });
-      _cooldownUntil = DateTime.now().add(const Duration(seconds: 2));
-      return;
-    }
 
-    if (rec.totalMasuk != null && rec.totalKeluar != null) {
-      _store.syncFromDashboard({
-        'total_masuk': rec.totalMasuk,
-        'total_keluar': rec.totalKeluar,
-      });
-    }
-
-    final phase = rec.phase;
-    setState(() {
-      _busy = false;
-      _liveBoxes = rec.boxes;
-    });
-
-    switch (phase) {
-      case ScanPhase.success:
-        await AlarmSoundService.instance.stopSpeaking();
-        if (!mounted) return;
-        setState(() {
-          _mismatchBanner = null;
-          _mismatchAttempt = 0;
-          _faceCovered = false;
-        });
-        final entry = rec.isEntryResult;
-        final session = entry
-            ? _store.recordEntry(
-                plate: rec.plateNumber,
-                time: rec.time,
-                ticketCode: rec.ticketCode,
-                imagePath: image.path,
-                boxes: rec.boxes,
-                size: size,
-                plateScore: rec.plateScore,
-                serverTotalMasuk: rec.totalMasuk,
-                serverTotalKeluar: rec.totalKeluar,
-              )
-            : _store.recordExit(
-                plate: rec.plateNumber,
-                time: rec.time,
-                ticketCode: rec.ticketCode,
-                imagePath: image.path,
-                boxes: rec.boxes,
-                size: size,
-                plateScore: rec.plateScore,
-                faceMatch: rec.faceScore,
-                serverTotalMasuk: rec.totalMasuk,
-                serverTotalKeluar: rec.totalKeluar,
-              );
-        await Navigator.of(context).push(MaterialPageRoute(
-          builder: (_) => ScanSuccessScreen(
-            record: rec,
-            session: session,
-            imagePath: image.path,
-            imageSize: size,
-            isEntry: entry,
-          ),
-        ));
-        _cooldownUntil = DateTime.now().add(const Duration(seconds: 2));
-        if (mounted) {
+      switch (phase) {
+        case ScanPhase.success:
+          if (displayImagePath == image.path) {
+            keepFile = true;
+          }
+          await AlarmSoundService.instance.stopSpeaking();
+          if (!mounted) return;
           setState(() {
-            _liveBoxes = const [];
-            _faceDetected = false;
-            _plateDetected = false;
-            _plateCandidate = null;
+            _mismatchBanner = null;
+            _mismatchAttempt = 0;
+            _faceCovered = false;
           });
-        }
-        break;
+          final entry = rec.isEntryResult;
+          final session = persistedInVerifier
+              ? persistedSession
+              : (entry
+                  ? _store.recordEntry(
+                      plate: rec.plateNumber,
+                      time: rec.time,
+                      ticketCode: rec.ticketCode,
+                      imagePath: displayImagePath,
+                      boxes: rec.boxes,
+                      size: size,
+                      plateScore: rec.plateScore,
+                      serverTotalMasuk: rec.totalMasuk,
+                      serverTotalKeluar: rec.totalKeluar,
+                    )
+                  : _store.recordExit(
+                      plate: rec.plateNumber,
+                      time: rec.time,
+                      ticketCode: rec.ticketCode,
+                      imagePath: displayImagePath,
+                      boxes: rec.boxes,
+                      size: size,
+                      plateScore: rec.plateScore,
+                      faceMatch: rec.faceScore,
+                      serverTotalMasuk: rec.totalMasuk,
+                      serverTotalKeluar: rec.totalKeluar,
+                    ));
+          await Navigator.of(context).push(MaterialPageRoute(
+            builder: (_) => ScanSuccessScreen(
+              record: rec,
+              session: session,
+              imagePath: displayImagePath,
+              imageSize: size,
+              isEntry: entry,
+            ),
+          ));
+          _cooldownUntil = DateTime.now().add(const Duration(seconds: 2));
+          if (mounted) {
+            setState(() {
+              _liveBoxes = const [];
+              _faceDetected = false;
+              _plateDetected = false;
+              _plateCandidate = null;
+            });
+            if (_store.scannerTabActive && _appLifecycle == AppLifecycleState.resumed) {
+              await _ensureCameraReady();
+            }
+          }
+          break;
 
-      case ScanPhase.mismatchRetry:
-        await AlarmSoundService.instance.playWarningBeep();
-        setState(() {
-          _mismatchBanner = rec;
-          _mismatchAttempt = rec.attempt;
-        });
-        _cooldownUntil = DateTime.now().add(const Duration(milliseconds: 2200));
-        break;
+        case ScanPhase.mismatchRetry:
+          await AlarmSoundService.instance.playWarningBeep();
+          if (!mounted) return;
+          setState(() {
+            _mismatchBanner = rec;
+            _mismatchAttempt = rec.attempt;
+          });
+          _cooldownUntil = DateTime.now().add(const Duration(milliseconds: 2200));
+          break;
 
-      case ScanPhase.alarm:
-        await AlarmSoundService.instance.stopSpeaking();
-        if (!mounted) return;
-        setState(() {
-          _mismatchBanner = null;
-          _mismatchAttempt = 0;
-          _faceCovered = false;
-        });
-        final regPlate = rec.registeredPlate ?? rec.plateNumber;
-        final registered = _store.findActive(regPlate);
-        _store.recordRejected(
-          plate: regPlate,
-          detectedPlate: rec.plateNumber,
-          mismatchType: rec.mismatchType,
-          time: rec.time,
-          ticketCode: rec.ticketCode,
-          imagePath: image.path,
-          boxes: rec.boxes,
-          size: size,
-          plateScore: rec.plateScore,
-          faceMatch: rec.faceScore,
-          note: rec.message.isNotEmpty ? rec.message : 'Alarm 3x verifikasi berbeda',
-          serverTotalMasuk: rec.totalMasuk,
-          serverTotalKeluar: rec.totalKeluar,
-        );
-        await Navigator.of(context).push(MaterialPageRoute(
-          builder: (_) => AlarmScreen(
-            record: rec,
-            registered: registered,
-            imagePath: image.path,
-            imageSize: size,
-          ),
-        ));
-        _cooldownUntil = DateTime.now().add(const Duration(seconds: 3));
-        break;
+        case ScanPhase.alarm:
+          if (displayImagePath == image.path) {
+            keepFile = true;
+          }
+          await AlarmSoundService.instance.stopSpeaking();
+          if (!mounted) return;
+          setState(() {
+            _mismatchBanner = null;
+            _mismatchAttempt = 0;
+            _faceCovered = false;
+          });
+          final regPlate = rec.registeredPlate ?? rec.plateNumber;
+          final registered = _store.findActive(regPlate);
+          if (!persistedInVerifier) {
+            _store.recordRejected(
+              plate: regPlate,
+              detectedPlate: rec.plateNumber,
+              mismatchType: rec.mismatchType,
+              time: rec.time,
+              ticketCode: rec.ticketCode,
+              imagePath: displayImagePath,
+              registeredImageUrl: rec.registeredImageUrl,
+              boxes: rec.boxes,
+              size: size,
+              plateScore: rec.plateScore,
+              faceMatch: rec.faceScore,
+              note: rec.message.isNotEmpty ? rec.message : 'Alarm 3x verifikasi berbeda',
+              serverTotalMasuk: rec.totalMasuk,
+              serverTotalKeluar: rec.totalKeluar,
+            );
+          }
+          await Navigator.of(context).push(MaterialPageRoute(
+            builder: (_) => AlarmScreen(
+              record: rec,
+              registered: registered,
+              imagePath: displayImagePath,
+              imageSize: size,
+            ),
+          ));
+          _cooldownUntil = DateTime.now().add(const Duration(seconds: 3));
+          if (mounted && _store.scannerTabActive && _appLifecycle == AppLifecycleState.resumed) {
+            await _ensureCameraReady();
+          }
+          break;
 
-      case ScanPhase.manual:
-      case ScanPhase.retrying:
-        if (rec.faceCovered) {
-          await AlarmSoundService.instance.speakFaceCoveredWarning();
-        }
-        setState(() {
-          _faceCovered = rec.faceCovered;
-          if (rec.message.isNotEmpty) _liveMessage = rec.message;
-        });
-        _cooldownUntil = DateTime.now().add(const Duration(milliseconds: 1500));
-        break;
+        case ScanPhase.manual:
+        case ScanPhase.retrying:
+          if (rec.faceCovered) {
+            await AlarmSoundService.instance.speakFaceCoveredWarning();
+          }
+          if (!mounted) return;
+          setState(() {
+            _faceCovered = rec.faceCovered;
+            if (rec.message.isNotEmpty) _liveMessage = rec.message;
+          });
+          _cooldownUntil = DateTime.now().add(const Duration(milliseconds: 1500));
+          break;
+      }
+    } finally {
+      if (mounted && _busy) {
+        setState(() => _busy = false);
+      }
+      if (!keepFile) {
+        try {
+          if (await image.exists()) await image.delete();
+        } catch (_) {}
+      }
     }
   }
 
   Future<void> _resetMismatch() async {
-    await _api.resetMismatch();
+    ParkingVerifier.instance.resetMismatch();
     if (!mounted) return;
     setState(() {
       _mismatchBanner = null;
@@ -357,86 +576,166 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
   }
 
   Future<void> _showServerDialog() async {
-    final ctrl = TextEditingController(text: AppConstants.baseUrl);
+    final urlCtrl = TextEditingController(text: AppConstants.baseUrl);
+    final keyCtrl = TextEditingController(text: AppConstants.apiKey);
     String? testMsg;
+    bool testOk = false;
     bool testing = false;
+    bool hideKey = true;
 
-    await showDialog<void>(
-      context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setDlgState) => AlertDialog(
-          title: Row(children: [
-            const KawaiiSparkle(size: 18, color: AppColors.primary),
-            const SizedBox(width: 8),
-            Text('Alamat Server AI', style: AppTheme.heading(size: 19, color: AppColors.textDark)),
-          ]),
-          content: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
-            Text(
-              'Pastikan HP dan laptop satu WiFi ya. Isi IP laptop dan port FastAPI di bawah:',
-              style: AppTheme.body(size: 12.5, color: AppColors.textMuted, height: 1.5),
-            ),
-            const SizedBox(height: 12),
-            TextField(
-              controller: ctrl,
-              style: AppTheme.mono(size: 13, color: AppColors.textDark),
-              decoration: const InputDecoration(hintText: 'http://192.168.1.15:8001'),
-            ),
-            if (testMsg != null) ...[
-              const SizedBox(height: 10),
-              Pill(
-                testMsg!,
-                bg: testMsg!.startsWith('Yeay') ? AppColors.successBg : AppColors.dangerBg,
-                fg: testMsg!.startsWith('Yeay') ? AppColors.success : AppColors.danger,
-                borderColor: testMsg!.startsWith('Yeay') ? AppColors.successBorder : AppColors.dangerBorder,
-              ),
-            ],
-          ]),
-          actionsPadding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
-          actions: [
-            Row(children: [
-              Expanded(
-                child: SquishyButton(
-                  label: testing ? 'Mengecek...' : 'Tes Koneksi',
-                  variant: SquishyVariant.secondary,
-                  compact: true,
-                  onPressed: testing
-                      ? null
-                      : () async {
-                          setDlgState(() {
-                            testing = true;
-                            testMsg = null;
-                          });
-                          AppConstants.setBaseUrl(ctrl.text);
-                          final ok = await _api.checkHealth();
-                          if (ok) await _syncDashboard();
-                          setDlgState(() {
-                            testing = false;
-                            testMsg = ok
-                                ? 'Yeay! Terhubung ke server'
-                                : 'Ups, belum nyambung ke ${AppConstants.baseUrl}';
-                          });
-                        },
-                ),
-              ),
-              const SizedBox(width: 10),
-              Expanded(
-                child: SquishyButton(
-                  label: 'Simpan ✨',
-                  variant: SquishyVariant.primary,
-                  compact: true,
-                  onPressed: () {
-                    AppConstants.setBaseUrl(ctrl.text);
-                    Navigator.pop(ctx);
-                    _syncDashboard();
-                    setState(() => _serverError = false);
-                  },
-                ),
-              ),
+    try {
+      await showDialog<void>(
+        context: context,
+        builder: (ctx) => StatefulBuilder(
+          builder: (ctx, setDlgState) => AlertDialog(
+            title: Row(children: [
+              const KawaiiSparkle(size: 18, color: AppColors.primary),
+              const SizedBox(width: 8),
+              Text('Koneksi Server AI', style: AppTheme.heading(size: 19, color: AppColors.textDark)),
             ]),
-          ],
+            content: SingleChildScrollView(
+              child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Text(
+                  'Pastikan HP dan laptop satu WiFi ya. Isi IP laptop, port FastAPI, serta API Key server:',
+                  style: AppTheme.body(size: 12.5, color: AppColors.textMuted, height: 1.5),
+                ),
+                const SizedBox(height: 12),
+                Text('URL Server (LAN / HTTPS)', style: AppTheme.body(size: 11.5, w: FontWeight.w700, color: AppColors.textDark)),
+                const SizedBox(height: 4),
+                TextField(
+                  controller: urlCtrl,
+                  keyboardType: TextInputType.url,
+                  style: AppTheme.mono(size: 13, color: AppColors.textDark),
+                  decoration: const InputDecoration(hintText: 'http://192.168.27.97:8001'),
+                ),
+                const SizedBox(height: 10),
+                Text('API Key (X-API-Key)', style: AppTheme.body(size: 11.5, w: FontWeight.w700, color: AppColors.textDark)),
+                const SizedBox(height: 4),
+                TextField(
+                  controller: keyCtrl,
+                  obscureText: hideKey,
+                  enableSuggestions: false,
+                  autocorrect: false,
+                  style: AppTheme.mono(size: 12.5, color: AppColors.textDark),
+                  decoration: InputDecoration(
+                    hintText: 'Salin dari .platewatch_secret',
+                    suffixIcon: IconButton(
+                      icon: Icon(hideKey ? Icons.visibility_rounded : Icons.visibility_off_rounded, size: 18),
+                      onPressed: () => setDlgState(() => hideKey = !hideKey),
+                    ),
+                  ),
+                ),
+                if (testMsg != null) ...[
+                  const SizedBox(height: 10),
+                  Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 8),
+                    decoration: BoxDecoration(
+                      color: testOk ? AppColors.successBg : AppColors.dangerBg,
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(
+                        color: testOk ? AppColors.successBorder : AppColors.dangerBorder,
+                      ),
+                    ),
+                    child: Text(
+                      testMsg!,
+                      style: AppTheme.body(
+                        size: 11.5,
+                        w: FontWeight.w700,
+                        color: testOk ? AppColors.success : AppColors.danger,
+                        height: 1.35,
+                      ),
+                    ),
+                  ),
+                ],
+                const SizedBox(height: 10),
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: TextButton.icon(
+                    onPressed: testing
+                        ? null
+                        : () async {
+                            await _store.clearAllPersisted();
+                            ParkingVerifier.instance.resetMismatch();
+                            if (!ctx.mounted) return;
+                            setDlgState(() {
+                              testOk = true;
+                              testMsg = 'Database SQLite HP & foto snapshot lokal berhasil direset.';
+                            });
+                          },
+                    icon: const Icon(Icons.delete_outline_rounded, size: 17, color: AppColors.danger),
+                    label: Text(
+                      'Reset Data Parkir (SQLite HP)',
+                      style: AppTheme.body(size: 11.5, w: FontWeight.w700, color: AppColors.danger),
+                    ),
+                  ),
+                ),
+              ]),
+            ),
+            actionsPadding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+            actions: [
+              Row(children: [
+                Expanded(
+                  child: SquishyButton(
+                    label: testing ? 'Mengecek...' : 'Tes Koneksi',
+                    variant: SquishyVariant.secondary,
+                    compact: true,
+                    onPressed: testing
+                        ? null
+                        : () async {
+                            setDlgState(() {
+                              testing = true;
+                              testMsg = null;
+                            });
+                            final res = await _api.checkHealthDetailed(
+                              baseUrl: urlCtrl.text,
+                              apiKey: keyCtrl.text,
+                            );
+                            if (!ctx.mounted) return;
+                            setDlgState(() {
+                              testing = false;
+                              testOk = res.isReady;
+                              testMsg = res.message;
+                            });
+                          },
+                  ),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: SquishyButton(
+                    label: 'Simpan ✨',
+                    variant: SquishyVariant.primary,
+                    compact: true,
+                    onPressed: testing
+                        ? null
+                        : () async {
+                            final err = await AppConstants.saveConfig(
+                              url: urlCtrl.text,
+                              key: keyCtrl.text,
+                            );
+                            if (!ctx.mounted) return;
+                            if (err != null) {
+                              setDlgState(() {
+                                testOk = false;
+                                testMsg = err;
+                              });
+                              return;
+                            }
+                            Navigator.pop(ctx);
+                            _syncDashboard();
+                            if (mounted) setState(() => _serverError = false);
+                          },
+                  ),
+                ),
+              ]),
+            ],
+          ),
         ),
-      ),
-    );
+      );
+    } finally {
+      urlCtrl.dispose();
+      keyCtrl.dispose();
+    }
   }
 
   @override
@@ -531,7 +830,7 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
                     ClipRRect(
                       borderRadius: BorderRadius.circular(18),
                       child: Stack(fit: StackFit.expand, children: [
-                        CameraView(controller: _cam, error: _camError),
+                        CameraView(controller: _cam, error: _camError, onRetry: _ensureCameraReady),
                         if (_liveBoxes.isNotEmpty) BBoxPointer(boxes: _liveBoxes),
                         CustomPaint(
                           painter: BracketPainter(

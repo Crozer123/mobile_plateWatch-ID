@@ -25,4 +25,13 @@ class BoundingBox {
       y2: (json['y2'] as num).toDouble(),
     );
   }
+
+  Map<String, dynamic> toJson() => {
+        'label': label,
+        'confidence': confidence,
+        'x1': x1,
+        'y1': y1,
+        'x2': x2,
+        'y2': y2,
+      };
 }
