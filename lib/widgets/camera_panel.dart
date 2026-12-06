@@ -102,20 +102,33 @@ class CameraView extends StatelessWidget {
   final CameraController? controller;
   final String? error;
   final VoidCallback? onRetry;
-  const CameraView({super.key, required this.controller, this.error, this.onRetry});
+  final bool active;
+  final int previewKey;
+  const CameraView({
+    super.key,
+    required this.controller,
+    this.error,
+    this.onRetry,
+    this.active = true,
+    this.previewKey = 0,
+  });
 
   @override
   Widget build(BuildContext context) {
     final c = controller;
+    final effectiveError = error ??
+        (c != null && c.value.hasError
+            ? 'Sesi kamera terputus.\nKetuk Buka Ulang Kamera untuk menyegarkan.'
+            : null);
     Widget child;
-    if (error != null) {
+    if (effectiveError != null) {
       child = Center(
         child: Padding(
           padding: const EdgeInsets.all(16),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              Text(error!, textAlign: TextAlign.center, style: AppTheme.body(size: 12.5, color: AppColors.card)),
+              Text(effectiveError, textAlign: TextAlign.center, style: AppTheme.body(size: 12.5, color: AppColors.card)),
               if (onRetry != null) ...[
                 const SizedBox(height: 12),
                 ElevatedButton.icon(
@@ -134,17 +147,21 @@ class CameraView extends StatelessWidget {
           ),
         ),
       );
-    } else if (c == null || !c.value.isInitialized) {
+    } else if (!active || c == null || !c.value.isInitialized) {
       child = const Center(child: CircularProgressIndicator(strokeWidth: 2.5, color: AppColors.primary));
     } else {
+      final previewWidget = CameraPreview(
+        c,
+        key: ValueKey('cam_preview_${c.cameraId}_$previewKey'),
+      );
       final size = c.value.previewSize;
       if (size == null || size.width <= 0 || size.height <= 0) {
-        child = Center(child: CameraPreview(c));
+        child = Center(child: previewWidget);
       } else {
         child = ClipRect(
           child: FittedBox(
             fit: BoxFit.cover,
-            child: SizedBox(width: size.height, height: size.width, child: CameraPreview(c)),
+            child: SizedBox(width: size.height, height: size.width, child: previewWidget),
           ),
         );
       }

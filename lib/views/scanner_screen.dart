@@ -5,18 +5,20 @@ import 'camera_screen.dart';
 /// (Masuk/Keluar, Konfirmasi Petugas, Alarm) tampil DI DALAM tab,
 /// dengan navigasi bawah tetap terlihat.
 class ScannerScreen extends StatefulWidget {
-  const ScannerScreen({super.key});
+  final GlobalKey<NavigatorState>? navigatorKey;
+  const ScannerScreen({super.key, this.navigatorKey});
   @override
   State<ScannerScreen> createState() => _ScannerScreenState();
 }
 
 class _ScannerScreenState extends State<ScannerScreen> {
-  final _navKey = GlobalKey<NavigatorState>();
+  late final GlobalKey<NavigatorState> _navKey =
+      widget.navigatorKey ?? GlobalKey<NavigatorState>();
 
   @override
   Widget build(BuildContext context) {
     return NavigatorPopHandler(
-      onPop: () => _navKey.currentState?.maybePop(),
+      onPopWithResult: (_) => _navKey.currentState?.maybePop(),
       child: Navigator(
         key: _navKey,
         onGenerateRoute: (_) => MaterialPageRoute(builder: (_) => const CameraScreen()),

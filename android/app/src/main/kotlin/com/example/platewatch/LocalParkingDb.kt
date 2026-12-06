@@ -216,10 +216,11 @@ class LocalParkingDb(private val context: Context) : SQLiteOpenHelper(
             val plateScore = (args["entry_plate_score"] as? Number)?.toDouble()
             val note = (args["note"] as? String) ?: "Sepeda motor masuk dicatat di SQLite HP"
 
+            val plateKey = normalizePlateKey(plateNumber)
             val values = ContentValues().apply {
                 put("ticket_code", ticketCode)
                 put("plate_number", plateNumber)
-                put("plate_key", normalizePlateKey(plateNumber))
+                put("plate_key", plateKey)
                 put("status", "ACTIVE")
                 put("entry_time", entryTime)
                 put("entry_image_path", persistedPath)
@@ -230,6 +231,8 @@ class LocalParkingDb(private val context: Context) : SQLiteOpenHelper(
             }
 
             val db = writableDatabase
+            // Hapus baris ACTIVE duplikat untuk plat yang sama agar sinkron dengan state di memori.
+            db.delete(TABLE_SESSIONS, "plate_key = ? AND status = 'ACTIVE'", arrayOf(plateKey))
             val rowId = db.insertOrThrow(TABLE_SESSIONS, null, values)
             val summary = summaryMap(db)
             return mapOf(
@@ -267,6 +270,7 @@ class LocalParkingDb(private val context: Context) : SQLiteOpenHelper(
             }
 
             val db = writableDatabase
+            var effectiveTicket = ticketCode
             val updated = if (ticketCode.isNotEmpty()) {
                 db.update(
                     TABLE_SESSIONS,
@@ -279,9 +283,9 @@ class LocalParkingDb(private val context: Context) : SQLiteOpenHelper(
             }
             if (updated == 0) {
                 val plateKey = normalizePlateKey((args["plate_number"] as? String).orEmpty())
-                val insertedTicket = if (ticketCode.isNotEmpty()) ticketCode else newTicketCode("PK")
+                effectiveTicket = if (ticketCode.isNotEmpty()) ticketCode else newTicketCode("PK")
                 val fallback = ContentValues(values).apply {
-                    put("ticket_code", insertedTicket)
+                    put("ticket_code", effectiveTicket)
                     put("plate_number", (args["plate_number"] as? String).orEmpty())
                     put("plate_key", plateKey)
                     put("entry_time", exitTime)
@@ -290,7 +294,7 @@ class LocalParkingDb(private val context: Context) : SQLiteOpenHelper(
             }
             val summary = summaryMap(db)
             return mapOf(
-                "ticket_code" to ticketCode,
+                "ticket_code" to effectiveTicket,
                 "exit_image_path" to persistedPath,
                 "total_masuk" to summary["total_masuk"],
                 "total_keluar" to summary["total_keluar"],

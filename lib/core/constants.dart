@@ -3,7 +3,7 @@ import 'package:flutter/services.dart';
 class AppConstants {
   static const String _envBaseUrl = String.fromEnvironment(
     'PLATEWATCH_BASE_URL',
-    defaultValue: 'http://192.168.27.97:8001',
+    defaultValue: 'http://192.168.1.200:8001',
   );
   static const String _envApiKey = String.fromEnvironment(
     'PLATEWATCH_API_KEY',
@@ -16,7 +16,7 @@ class AppConstants {
 
   /// Alamat base URL server FastAPI di laptop (ganti lewat tombol Setting di kamera jika IP berubah).
   static String baseUrl =
-      normalizeAndValidateUrl(_envBaseUrl) ?? 'http://192.168.27.97:8001';
+      normalizeAndValidateUrl(_envBaseUrl) ?? 'http://192.168.1.200:8001';
 
   /// API key untuk autentikasi header X-API-Key ke server FastAPI.
   static String apiKey = _envApiKey.trim();

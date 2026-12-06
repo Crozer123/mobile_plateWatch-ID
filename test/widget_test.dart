@@ -7,10 +7,12 @@ import 'package:platewatch/models/bounding_box.dart';
 import 'package:platewatch/models/parking_record.dart';
 import 'package:platewatch/models/parking_session.dart';
 import 'package:platewatch/services/alarm_sound_service.dart';
+import 'package:platewatch/services/api_service.dart';
 import 'package:platewatch/services/parking_store.dart';
 import 'package:platewatch/services/parking_verifier.dart';
 import 'package:platewatch/views/active_parking_screen.dart';
 import 'package:platewatch/views/camera_screen.dart';
+import 'package:platewatch/views/main_shell.dart';
 import 'package:platewatch/widgets/camera_panel.dart';
 
 void main() {
@@ -209,7 +211,50 @@ void main() {
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
     await tester.pump(const Duration(milliseconds: 20));
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
-    await tester.pump(const Duration(milliseconds: 100));
+    await tester.pump(const Duration(milliseconds: 300));
     expect(find.byType(CameraScreen), findsOneWidget);
+  });
+
+  testWidgets('MainShell survives rapid tab switching Scanner -> Dashboard -> Riwayat -> Scanner', (WidgetTester tester) async {
+    ParkingStore.instance.setScannerTabActive(true);
+    await tester.pumpWidget(const MaterialApp(home: MainShell()));
+    await tester.pump(const Duration(milliseconds: 80));
+
+    await tester.tap(find.text('Dashboard'));
+    await tester.pump(const Duration(milliseconds: 80));
+    expect(ParkingStore.instance.scannerTabActive, isFalse);
+
+    await tester.tap(find.text('Riwayat'));
+    await tester.pump(const Duration(milliseconds: 80));
+    expect(ParkingStore.instance.scannerTabActive, isFalse);
+
+    await tester.tap(find.text('Scanner'));
+    await tester.pump(const Duration(milliseconds: 120));
+    expect(ParkingStore.instance.scannerTabActive, isTrue);
+
+    await tester.tap(find.text('Dashboard'));
+    await tester.pump(const Duration(milliseconds: 40));
+    await tester.tap(find.text('Scanner'));
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(ParkingStore.instance.scannerTabActive, isTrue);
+    expect(find.byType(CameraScreen), findsOneWidget);
+  });
+
+  test('HealthCheckResult formats active backend models summary cleanly', () {
+    const h = HealthCheckResult(
+      reachable: true,
+      authRequired: true,
+      authenticated: true,
+      models: {
+        'yunet': true,
+        'sface': true,
+        'face_yolo': true,
+        'plate_yolo': false,
+        'easyocr': true,
+      },
+      message: 'OK',
+    );
+    expect(h.isReady, isTrue);
+    expect(h.modelsSummary, 'YuNet, SFace, Face YOLO, EasyOCR');
   });
 }

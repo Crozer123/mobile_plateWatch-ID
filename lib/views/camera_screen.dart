@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 import 'package:camera/camera.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:image_picker/image_picker.dart';
 import '../core/app_colors.dart';
 import '../core/app_theme.dart';
@@ -41,11 +42,13 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
 
   CameraController? _cam;
   String? _camError;
-  int _camEpoch = 0;
-  bool _camInitializing = false;
-  bool _camReinitPending = false;
+  int _previewRevision = 0;
+  bool _previewActive = false;
+  bool _isPreviewPaused = false;
   bool _pickingGallery = false;
-  Future<void>? _disposeFuture;
+  bool _routeCovered = false;
+  Future<void> _camOpChain = Future<void>.value();
+  Future<void>? _activeCaptureFuture;
   AppLifecycleState _appLifecycle = AppLifecycleState.resumed;
   bool _wasScannerActive = true;
 
@@ -66,6 +69,13 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
   ParkingRecord? _mismatchBanner;
   int _mismatchAttempt = 0;
 
+  bool get _canShowCameraNow =>
+      mounted &&
+      _store.scannerTabActive &&
+      _appLifecycle == AppLifecycleState.resumed &&
+      !_pickingGallery &&
+      !_routeCovered;
+
   @override
   void initState() {
     super.initState();
@@ -73,7 +83,7 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
     _store.addListener(_onStoreChanged);
     WidgetsBinding.instance.addObserver(this);
     if (_wasScannerActive) {
-      _ensureCameraReady();
+      _scheduleResumeOrInit();
     }
     _syncDashboard();
     _autoTimer = Timer.periodic(const Duration(milliseconds: 1100), (_) => _autoTick());
@@ -84,9 +94,39 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
     _store.removeListener(_onStoreChanged);
     WidgetsBinding.instance.removeObserver(this);
     _autoTimer?.cancel();
-    _camEpoch++;
-    _cam?.dispose();
+    unawaited(AlarmSoundService.instance.stopSpeaking());
+    final old = _cam;
+    _cam = null;
+    if (old != null) {
+      unawaited(old.dispose().catchError((_) {}));
+    }
     super.dispose();
+  }
+
+  Future<void> _enqueueCamOp(Future<void> Function() task) {
+    final next = _camOpChain.then((_) async {
+      try {
+        await task();
+      } catch (_) {}
+    });
+    _camOpChain = next;
+    return next;
+  }
+
+  Future<void> _waitForActiveCapture() async {
+    final cap = _activeCaptureFuture;
+    if (cap != null) {
+      try {
+        await cap;
+      } catch (_) {}
+    }
+  }
+
+  void _scheduleResumeOrInit({bool forceRecreate = false}) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!_canShowCameraNow) return;
+      _enqueueCamOp(() => _resumeOrInitLocked(forceRecreate: forceRecreate));
+    });
   }
 
   void _onStoreChanged() {
@@ -94,23 +134,42 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
     if (nowActive == _wasScannerActive) return;
     _wasScannerActive = nowActive;
     if (!nowActive) {
-      _releaseCamera();
-    } else if (mounted && _appLifecycle == AppLifecycleState.resumed && !_pickingGallery) {
-      _ensureCameraReady();
+      unawaited(AlarmSoundService.instance.stopSpeaking());
+      if (mounted && _previewActive) {
+        setState(() => _previewActive = false);
+      } else {
+        _previewActive = false;
+      }
+      // Saat ganti tab di dalam aplikasi, cukup pausePreview (jangan dispose CameraX)
+      // agar tidak terjadi layar hitam saat kembali ke tab Scanner.
+      _enqueueCamOp(_pausePreviewLocked);
+    } else if (_canShowCameraNow) {
+      _scheduleResumeOrInit();
     }
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     _appLifecycle = state;
-    if (state == AppLifecycleState.inactive ||
-        state == AppLifecycleState.paused ||
+    if (state == AppLifecycleState.inactive) {
+      if (mounted && _previewActive) {
+        setState(() => _previewActive = false);
+      } else {
+        _previewActive = false;
+      }
+      _enqueueCamOp(_pausePreviewLocked);
+    } else if (state == AppLifecycleState.paused ||
         state == AppLifecycleState.hidden ||
         state == AppLifecycleState.detached) {
-      _releaseCamera();
+      if (mounted && _previewActive) {
+        setState(() => _previewActive = false);
+      } else {
+        _previewActive = false;
+      }
+      _enqueueCamOp(_releaseCameraLocked);
     } else if (state == AppLifecycleState.resumed) {
-      if (!_pickingGallery && _store.scannerTabActive) {
-        _ensureCameraReady();
+      if (_canShowCameraNow) {
+        _scheduleResumeOrInit();
       }
     }
   }
@@ -119,72 +178,107 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
     await _store.initFromLocalDb();
     final health = await _api.checkHealthDetailed();
     if (!mounted) return;
-    if (health.isReady && _serverError) {
-      setState(() => _serverError = false);
+    if (health.isReady) {
+      if (_serverError) setState(() => _serverError = false);
+    } else if (health.reachable && !health.authenticated) {
+      setState(() => _serverError = true);
     }
   }
 
-  Future<void> _releaseCamera() async {
-    _camEpoch++;
-    final old = _cam;
-    if (mounted) {
-      setState(() => _cam = null);
-    } else {
-      _cam = null;
+  Future<void> _pausePreviewLocked() async {
+    await _waitForActiveCapture();
+    final c = _cam;
+    if (c == null || !c.value.isInitialized) return;
+    if (c.value.hasError) {
+      await _releaseCameraLocked();
+      return;
     }
-    if (old != null) {
-      final f = old.dispose();
-      _disposeFuture = f;
+    if (!_isPreviewPaused) {
       try {
-        await f;
+        await c.pausePreview();
+        _isPreviewPaused = true;
       } catch (_) {
-      } finally {
-        if (identical(_disposeFuture, f)) _disposeFuture = null;
+        // Jika pausePreview gagal di OEM tertentu, lepas bersih agar bisa dibuka ulang segar.
+        await _releaseCameraLocked();
       }
     }
   }
 
-  Future<void> _ensureCameraReady() async {
-    if (!mounted || !_store.scannerTabActive) return;
-    if (_pickingGallery || _appLifecycle != AppLifecycleState.resumed) return;
-    final existing = _cam;
-    if (existing != null && existing.value.isInitialized && !existing.value.hasError) {
-      return;
+  Future<void> _releaseCameraLocked() async {
+    await _waitForActiveCapture();
+    final old = _cam;
+    _isPreviewPaused = false;
+    if (mounted) {
+      setState(() {
+        _cam = null;
+        _previewActive = false;
+      });
+    } else {
+      _cam = null;
+      _previewActive = false;
     }
-    if (_camInitializing) {
-      _camReinitPending = true;
+    if (old != null) {
+      try {
+        await old.dispose();
+      } catch (_) {}
+      // Beri jeda singkat agar CameraX/HAL Android benar-benar selesai melepas kamera.
+      await Future.delayed(const Duration(milliseconds: 220));
+    }
+  }
+
+  Future<void> _resumeOrInitLocked({bool forceRecreate = false}) async {
+    if (!_canShowCameraNow) return;
+
+    final existing = _cam;
+    if (!forceRecreate &&
+        existing != null &&
+        existing.value.isInitialized &&
+        !existing.value.hasError) {
+      if (_isPreviewPaused) {
+        try {
+          await existing.resumePreview();
+          _isPreviewPaused = false;
+        } catch (_) {
+          // Fallback: bangun ulang controller jika CameraX preview tidak bisa di-resume.
+          await _recreateCameraLocked();
+          return;
+        }
+      }
+      if (!_canShowCameraNow) {
+        await _pausePreviewLocked();
+        return;
+      }
+      if (mounted) {
+        setState(() {
+          _previewRevision++;
+          _previewActive = true;
+          _camError = null;
+        });
+      }
       return;
     }
 
-    _camInitializing = true;
-    final epoch = ++_camEpoch;
+    await _recreateCameraLocked();
+  }
+
+  Future<void> _recreateCameraLocked() async {
+    if (!_canShowCameraNow) return;
+
+    await _releaseCameraLocked();
+    if (!_canShowCameraNow) return;
+
     if (mounted && _camError != null) {
       setState(() => _camError = null);
     }
 
     try {
-      final pendingDispose = _disposeFuture;
-      if (pendingDispose != null) {
-        await pendingDispose;
-      }
-      if (!mounted ||
-          epoch != _camEpoch ||
-          !_store.scannerTabActive ||
-          _appLifecycle != AppLifecycleState.resumed ||
-          _pickingGallery) {
-        return;
-      }
-
       final cams = await availableCameras();
-      if (!mounted ||
-          epoch != _camEpoch ||
-          !_store.scannerTabActive ||
-          _appLifecycle != AppLifecycleState.resumed ||
-          _pickingGallery) {
-        return;
-      }
+      if (!_canShowCameraNow) return;
+
       if (cams.isEmpty) {
-        setState(() => _camError = 'Kamera tidak ditemukan.\nCoba pakai tombol galeri di atas ya!');
+        if (mounted) {
+          setState(() => _camError = 'Kamera tidak ditemukan.\nCoba pakai tombol galeri di atas ya!');
+        }
         return;
       }
 
@@ -192,13 +286,7 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
       CameraController? created;
       Object? lastErr;
       for (var attempt = 0; attempt < 2; attempt++) {
-        if (!mounted ||
-            epoch != _camEpoch ||
-            !_store.scannerTabActive ||
-            _appLifecycle != AppLifecycleState.resumed ||
-            _pickingGallery) {
-          return;
-        }
+        if (!_canShowCameraNow) return;
         final ctrl = CameraController(cam, ResolutionPreset.medium, enableAudio: false);
         try {
           await ctrl.initialize();
@@ -217,7 +305,7 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
       }
 
       if (created == null) {
-        if (mounted && epoch == _camEpoch) {
+        if (mounted) {
           final isPerm = lastErr is CameraException &&
               (lastErr.code.toLowerCase().contains('access') || lastErr.code.toLowerCase().contains('permission'));
           setState(() {
@@ -229,11 +317,7 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
         return;
       }
 
-      if (!mounted ||
-          epoch != _camEpoch ||
-          !_store.scannerTabActive ||
-          _appLifecycle != AppLifecycleState.resumed ||
-          _pickingGallery) {
+      if (!_canShowCameraNow) {
         try {
           await created.dispose();
         } catch (_) {}
@@ -244,45 +328,38 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
         await created.setFlashMode(FlashMode.off);
       } catch (_) {}
 
-      if (!mounted ||
-          epoch != _camEpoch ||
-          !_store.scannerTabActive ||
-          _appLifecycle != AppLifecycleState.resumed ||
-          _pickingGallery) {
+      if (!_canShowCameraNow) {
         try {
           await created.dispose();
         } catch (_) {}
         return;
       }
 
-      setState(() {
-        _cam = created;
-        _camError = null;
-      });
-    } catch (_) {
-      if (mounted && epoch == _camEpoch) {
-        setState(() => _camError = 'Kamera belum bisa dibuka.\nCek izin kamera di setelan HP yuk!');
+      _isPreviewPaused = false;
+      if (mounted) {
+        setState(() {
+          _cam = created;
+          _previewRevision++;
+          _previewActive = true;
+          _camError = null;
+        });
       }
-    } finally {
-      _camInitializing = false;
-      final wantRetry = _camReinitPending;
-      _camReinitPending = false;
-      if (wantRetry &&
-          mounted &&
-          _store.scannerTabActive &&
-          _appLifecycle == AppLifecycleState.resumed &&
-          !_pickingGallery &&
-          _cam == null) {
-        scheduleMicrotask(_ensureCameraReady);
+    } catch (_) {
+      if (mounted) {
+        setState(() => _camError = 'Kamera belum bisa dibuka.\nCek izin kamera di setelan HP yuk!');
       }
     }
   }
 
+  void _forceRestartCamera() {
+    if (!_canShowCameraNow) return;
+    _enqueueCamOp(() => _resumeOrInitLocked(forceRecreate: true));
+  }
+
   Future<void> _autoTick() async {
-    if (!mounted) return;
-    if (!_autoScanEnabled || _busy || _checkingFrame || _pickingGallery) return;
-    if (_appLifecycle != AppLifecycleState.resumed) return;
-    if (!_store.scannerTabActive) return;
+    if (!_canShowCameraNow) return;
+    if (!_autoScanEnabled || _busy || _checkingFrame || !_previewActive || _isPreviewPaused) return;
+    if (ApiService.lastAuthError) return;
     if (ModalRoute.of(context)?.isCurrent != true) return;
     if (DateTime.now().isBefore(_cooldownUntil)) return;
 
@@ -292,8 +369,13 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
     _checkingFrame = true;
     File? frameFile;
     try {
-      final x = await c.takePicture();
+      final captureFuture = c.takePicture();
+      _activeCaptureFuture = captureFuture.then((_) {}, onError: (_) {});
+      final x = await captureFuture;
+      _activeCaptureFuture = null;
       frameFile = File(x.path);
+
+      if (!_canShowCameraNow) return;
 
       if (kUseMockScan) {
         await _processCaptured(frameFile);
@@ -305,6 +387,12 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
       if (!mounted) return;
 
       if (det == null) {
+        if (ApiService.lastStatusCode == 429 && !ApiService.lastAuthError) {
+          _cooldownUntil = DateTime.now().add(const Duration(seconds: 15));
+        } else if (!ApiService.lastAuthError) {
+          // Backoff 3.5 detik saat server belum nyambung agar tidak spam shutter kamera.
+          _cooldownUntil = DateTime.now().add(const Duration(milliseconds: 3500));
+        }
         setState(() {
           _serverError = true;
           _faceDetected = false;
@@ -332,7 +420,7 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
         await AlarmSoundService.instance.stopSpeaking();
       }
 
-      if (det.readyToCapture) {
+      if (det.readyToCapture && _canShowCameraNow) {
         final captured = frameFile;
         frameFile = null;
         await _processCaptured(captured);
@@ -340,6 +428,7 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
     } catch (_) {
       // Abaikan frame error sesaat; loop akan lanjut di tick berikutnya
     } finally {
+      _activeCaptureFuture = null;
       if (frameFile != null) {
         try {
           if (await frameFile.exists()) await frameFile.delete();
@@ -352,7 +441,8 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
   Future<void> _pickGallery() async {
     if (_busy || _pickingGallery) return;
     _pickingGallery = true;
-    await _releaseCamera();
+    if (mounted) setState(() => _previewActive = false);
+    await _enqueueCamOp(_releaseCameraLocked);
     try {
       final x = await ImagePicker().pickImage(source: ImageSource.gallery);
       if (x != null && mounted) {
@@ -360,8 +450,8 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
       }
     } finally {
       _pickingGallery = false;
-      if (mounted && _store.scannerTabActive && _appLifecycle == AppLifecycleState.resumed) {
-        await _ensureCameraReady();
+      if (_canShowCameraNow) {
+        _scheduleResumeOrInit();
       }
     }
   }
@@ -463,15 +553,23 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
                       serverTotalMasuk: rec.totalMasuk,
                       serverTotalKeluar: rec.totalKeluar,
                     ));
-          await Navigator.of(context).push(MaterialPageRoute(
-            builder: (_) => ScanSuccessScreen(
-              record: rec,
-              session: session,
-              imagePath: displayImagePath,
-              imageSize: size,
-              isEntry: entry,
-            ),
-          ));
+          _routeCovered = true;
+          if (mounted) setState(() => _previewActive = false);
+          await _enqueueCamOp(_pausePreviewLocked);
+          if (!mounted) return;
+          try {
+            await Navigator.of(context).push(MaterialPageRoute(
+              builder: (_) => ScanSuccessScreen(
+                record: rec,
+                session: session,
+                imagePath: displayImagePath,
+                imageSize: size,
+                isEntry: entry,
+              ),
+            ));
+          } finally {
+            _routeCovered = false;
+          }
           _cooldownUntil = DateTime.now().add(const Duration(seconds: 2));
           if (mounted) {
             setState(() {
@@ -480,8 +578,8 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
               _plateDetected = false;
               _plateCandidate = null;
             });
-            if (_store.scannerTabActive && _appLifecycle == AppLifecycleState.resumed) {
-              await _ensureCameraReady();
+            if (_canShowCameraNow) {
+              _scheduleResumeOrInit();
             }
           }
           break;
@@ -527,17 +625,25 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
               serverTotalKeluar: rec.totalKeluar,
             );
           }
-          await Navigator.of(context).push(MaterialPageRoute(
-            builder: (_) => AlarmScreen(
-              record: rec,
-              registered: registered,
-              imagePath: displayImagePath,
-              imageSize: size,
-            ),
-          ));
+          _routeCovered = true;
+          if (mounted) setState(() => _previewActive = false);
+          await _enqueueCamOp(_pausePreviewLocked);
+          if (!mounted) return;
+          try {
+            await Navigator.of(context).push(MaterialPageRoute(
+              builder: (_) => AlarmScreen(
+                record: rec,
+                registered: registered,
+                imagePath: displayImagePath,
+                imageSize: size,
+              ),
+            ));
+          } finally {
+            _routeCovered = false;
+          }
           _cooldownUntil = DateTime.now().add(const Duration(seconds: 3));
-          if (mounted && _store.scannerTabActive && _appLifecycle == AppLifecycleState.resumed) {
-            await _ensureCameraReady();
+          if (mounted && _canShowCameraNow) {
+            _scheduleResumeOrInit();
           }
           break;
 
@@ -606,7 +712,7 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
                   controller: urlCtrl,
                   keyboardType: TextInputType.url,
                   style: AppTheme.mono(size: 13, color: AppColors.textDark),
-                  decoration: const InputDecoration(hintText: 'http://192.168.27.97:8001'),
+                  decoration: const InputDecoration(hintText: 'http://192.168.1.200:8001'),
                 ),
                 const SizedBox(height: 10),
                 Text('API Key (X-API-Key)', style: AppTheme.body(size: 11.5, w: FontWeight.w700, color: AppColors.textDark)),
@@ -618,10 +724,27 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
                   autocorrect: false,
                   style: AppTheme.mono(size: 12.5, color: AppColors.textDark),
                   decoration: InputDecoration(
-                    hintText: 'Salin dari .platewatch_secret',
-                    suffixIcon: IconButton(
-                      icon: Icon(hideKey ? Icons.visibility_rounded : Icons.visibility_off_rounded, size: 18),
-                      onPressed: () => setDlgState(() => hideKey = !hideKey),
+                    hintText: 'Salin dari Deep learning plat/.platewatch_secret',
+                    suffixIcon: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        IconButton(
+                          tooltip: 'Tempel dari clipboard',
+                          icon: const Icon(Icons.content_paste_rounded, size: 18),
+                          onPressed: () async {
+                            final clip = await Clipboard.getData('text/plain');
+                            final pasted = clip?.text?.trim() ?? '';
+                            if (pasted.isNotEmpty) {
+                              keyCtrl.text = pasted;
+                              setDlgState(() {});
+                            }
+                          },
+                        ),
+                        IconButton(
+                          icon: Icon(hideKey ? Icons.visibility_rounded : Icons.visibility_off_rounded, size: 18),
+                          onPressed: () => setDlgState(() => hideKey = !hideKey),
+                        ),
+                      ],
                     ),
                   ),
                 ),
@@ -722,8 +845,11 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
                               return;
                             }
                             Navigator.pop(ctx);
-                            _syncDashboard();
+                            ApiService.lastAuthError = false;
+                            ApiService.lastStatusCode = null;
+                            _cooldownUntil = DateTime.fromMillisecondsSinceEpoch(0);
                             if (mounted) setState(() => _serverError = false);
+                            _syncDashboard();
                           },
                   ),
                 ),
@@ -830,7 +956,13 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
                     ClipRRect(
                       borderRadius: BorderRadius.circular(18),
                       child: Stack(fit: StackFit.expand, children: [
-                        CameraView(controller: _cam, error: _camError, onRetry: _ensureCameraReady),
+                        CameraView(
+                          controller: _cam,
+                          error: _camError,
+                          active: _previewActive,
+                          previewKey: _previewRevision,
+                          onRetry: _forceRestartCamera,
+                        ),
                         if (_liveBoxes.isNotEmpty) BBoxPointer(boxes: _liveBoxes),
                         CustomPaint(
                           painter: BracketPainter(
@@ -862,6 +994,26 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
                       top: 10,
                       left: 10,
                       child: StickerTag('Cam Pos 01 ✦', angle: -0.05),
+                    ),
+                    Positioned(
+                      top: 10,
+                      right: 10,
+                      child: SquishyTap(
+                        onTap: _busy ? null : _forceRestartCamera,
+                        child: Tooltip(
+                          message: 'Segarkan kamera',
+                          child: Container(
+                            width: 34,
+                            height: 34,
+                            decoration: BoxDecoration(
+                              color: AppColors.elevated.withValues(alpha: .92),
+                              borderRadius: BorderRadius.circular(999),
+                              border: Border.all(color: AppColors.border, width: 1.8),
+                            ),
+                            child: const Icon(Icons.refresh_rounded, size: 18, color: AppColors.primaryDark),
+                          ),
+                        ),
+                      ),
                     ),
                   ]),
                 ),
